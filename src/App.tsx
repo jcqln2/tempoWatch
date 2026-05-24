@@ -1,298 +1,316 @@
-import { FaucetPanel } from "./components/FaucetPanel";
-import { RpcReference } from "./components/RpcReference";
-import { useChainWatch } from "./hooks/useChainWatch";
+import { useCallback, useEffect, useState } from "react";
 import {
-  formatActivationTime,
-  formatGas,
-  formatGwei,
-  formatTimestamp,
-  NETWORKS,
-  RPC_DOCS_URL,
-  shortenHash,
-  type NetworkId,
-} from "./lib/rpc";
+  addAddress,
+  getAddresses,
+  getAlerts,
+  getMe,
+  removeAddress,
+  startCheckout,
+  updateSettings,
+  type Alert,
+  type MeResponse,
+  type WatchedAddress,
+} from "./api";
 import "./App.css";
 
-function StatCard({
-  label,
-  value,
-  hint,
-  mono,
-}: {
-  label: string;
-  value: string;
-  hint?: string;
-  mono?: boolean;
-}) {
-  return (
-    <article className="stat-card">
-      <span className="stat-label">{label}</span>
-      <span className={`stat-value${mono ? " mono" : ""}`}>{value}</span>
-      {hint ? <span className="stat-hint">{hint}</span> : null}
-    </article>
-  );
+function shorten(addr: string) {
+  return `${addr.slice(0, 8)}…${addr.slice(-6)}`;
 }
 
 export default function App() {
-  const {
-    network,
-    setNetwork,
-    snapshot,
-    loading,
-    error,
-    lastUpdated,
-    paused,
-    setPaused,
-    refresh,
-    config,
-  } = useChainWatch("testnet");
+  const [me, setMe] = useState<MeResponse | null>(null);
+  const [addresses, setAddresses] = useState<WatchedAddress[]>([]);
+  const [alerts, setAlerts] = useState<Alert[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [checkoutLoading, setCheckoutLoading] = useState(false);
+  const [newAddress, setNewAddress] = useState("");
+  const [newLabel, setNewLabel] = useState("");
+  const [webhookUrl, setWebhookUrl] = useState("");
+  const [network, setNetwork] = useState("mainnet");
+  const [error, setError] = useState<string | null>(null);
+  const [savingWebhook, setSavingWebhook] = useState(false);
+  const [webhookSecret, setWebhookSecret] = useState<string | null>(null);
 
-  const block = snapshot?.latestBlock;
-  const forks = snapshot?.forkSchedule.schedule ?? [];
-  const activeFork = snapshot?.forkSchedule.active;
+  const subscribed = me?.subscribed ?? false;
+
+  const refresh = useCallback(async () => {
+    try {
+      const profile = await getMe();
+      setMe(profile);
+      setWebhookUrl(profile.settings.webhookUrl ?? "");
+      setNetwork(profile.settings.network);
+      setWebhookSecret(profile.webhookSecret);
+
+      if (profile.subscribed) {
+        const [{ addresses: addrs }, { alerts: list }] = await Promise.all([
+          getAddresses(),
+          getAlerts(),
+        ]);
+        setAddresses(addrs);
+        setAlerts(list);
+      }
+    } catch {
+      setError("Could not reach the server. Run npm run dev.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    const id = setInterval(() => {
+      if (subscribed) void refresh();
+    }, 8_000);
+    return () => clearInterval(id);
+  }, [refresh, subscribed]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("subscribed") === "1") {
+      window.history.replaceState({}, "", "/");
+      void refresh();
+    }
+  }, [refresh]);
+
+  async function handleSubscribe() {
+    setCheckoutLoading(true);
+    setError(null);
+    try {
+      const { url } = await startCheckout();
+      window.location.href = url;
+    } catch (err) {
+      const e = err as { data?: { message?: string }; message?: string };
+      setError(e.data?.message ?? e.message ?? "Checkout failed");
+    } finally {
+      setCheckoutLoading(false);
+    }
+  }
+
+  async function handleAddAddress(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    try {
+      const { addresses: addrs } = await addAddress(newAddress, newLabel);
+      setAddresses(addrs);
+      setNewAddress("");
+      setNewLabel("");
+    } catch (err) {
+      const e = err as { data?: { error?: string } };
+      setError(
+        e.data?.error === "duplicate_address"
+          ? "That address is already on your list."
+          : e.data?.error === "invalid_address"
+            ? "Enter a valid 0x address."
+            : "Could not add address.",
+      );
+    }
+  }
+
+  async function handleSaveWebhook(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingWebhook(true);
+    try {
+      await updateSettings({ webhookUrl, network });
+    } catch {
+      setError("Could not save settings.");
+    } finally {
+      setSavingWebhook(false);
+    }
+  }
+
+  if (loading) {
+    return (
+      <div className="app loading-screen">
+        <p>Loading…</p>
+      </div>
+    );
+  }
 
   return (
     <div className="app">
-      <header className="header">
-        <div className="brand">
-          <span className="pulse" aria-hidden />
-          <div>
-            <h1>Tempo Watch</h1>
-            <p className="tagline">
-              Live monitor via{" "}
-              <a href={RPC_DOCS_URL} target="_blank" rel="noreferrer">
-                Tempo JSON-RPC
-              </a>
-            </p>
-          </div>
-        </div>
-
-        <div className="header-actions">
-          <div className="network-toggle" role="group" aria-label="Network">
-            {(Object.keys(NETWORKS) as NetworkId[]).map((id) => (
-              <button
-                key={id}
-                type="button"
-                className={network === id ? "active" : ""}
-                onClick={() => setNetwork(id)}
-              >
-                {NETWORKS[id].label}
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            className="ghost-btn"
-            onClick={() => setPaused((p) => !p)}
-          >
-            {paused ? "Resume" : "Pause"}
-          </button>
-          <button type="button" className="ghost-btn" onClick={() => void refresh()}>
-            Refresh
-          </button>
-        </div>
+      <header className="topbar">
+        <div className="logo">Tempo Watch</div>
+        <span className="badge">Payment alerts</span>
       </header>
 
-      <section className="rpc-banner">
-        <span className="rpc-label">RPC endpoint</span>
-        <code>{config.rpcUrl}</code>
-        {lastUpdated ? (
-          <span className="updated">
-            Updated {lastUpdated.toLocaleTimeString()}
-            {paused ? " · paused" : " · auto-refresh 4s"}
-          </span>
-        ) : null}
-      </section>
-
-      {error ? (
-        <div className="alert" role="alert">
-          <strong>RPC error</strong>
-          <p>{error}</p>
-        </div>
-      ) : null}
-
-      <section className="stats-grid" aria-busy={loading && !snapshot}>
-        <StatCard
-          label="Block height"
-          value={
-            snapshot
-              ? snapshot.blockNumber.toLocaleString()
-              : loading
-                ? "…"
-                : "—"
-          }
-          hint={block ? shortenHash(block.hash, 8) : undefined}
-          mono
-        />
-        <StatCard
-          label="Chain ID"
-          value={
-            snapshot
-              ? `${snapshot.chainId} (0x${snapshot.chainId.toString(16)})`
-              : "…"
-          }
-        />
-        <StatCard
-          label="Active fork"
-          value={activeFork ?? "…"}
-          hint="tempo_forkSchedule"
-        />
-        <StatCard
-          label="Transactions (latest block)"
-          value={block ? String(block.transactionCount) : "…"}
-        />
-        <StatCard
-          label="Gas used"
-          value={
-            block ? formatGas(block.gasUsed, block.gasLimit) : "…"
-          }
-          hint={
-            block
-              ? `${block.gasUsed.toLocaleString()} / ${block.gasLimit.toLocaleString()}`
-              : undefined
-          }
-        />
-        <StatCard
-          label="Gas price"
-          value={
-            snapshot?.gasPrice != null
-              ? `${formatGwei(snapshot.gasPrice)} gwei`
-              : "—"
-          }
-        />
-      </section>
-
-      {block ? (
-        <section className="panel">
-          <h2>Latest block</h2>
-          <dl className="detail-grid">
-            <div>
-              <dt>Number</dt>
-              <dd className="mono">{block.number.toLocaleString()}</dd>
-            </div>
-            <div>
-              <dt>Timestamp</dt>
-              <dd>{formatTimestamp(block.timestamp)}</dd>
-            </div>
-            <div>
-              <dt>Miner</dt>
-              <dd className="mono">
-                <a
-                  href={`${config.explorerUrl}/address/${block.miner}`}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  {shortenHash(block.miner, 8)}
-                </a>
-              </dd>
-            </div>
-            <div>
-              <dt>Base fee</dt>
-              <dd>
-                {block.baseFeePerGas != null
-                  ? `${formatGwei(block.baseFeePerGas)} gwei`
-                  : "—"}
-              </dd>
-            </div>
-            {block.consensus ? (
-              <>
-                <div>
-                  <dt>Consensus epoch</dt>
-                  <dd>{block.consensus.epoch}</dd>
-                </div>
-                <div>
-                  <dt>View</dt>
-                  <dd>
-                    {block.consensus.view}
-                    <span className="muted">
-                      {" "}
-                      (parent {block.consensus.parentView})
-                    </span>
-                  </dd>
-                </div>
-              </>
-            ) : null}
-            <div className="span-2">
-              <dt>Block hash</dt>
-              <dd className="mono">
-                <a
-                  href={`${config.explorerUrl}/block/${block.hash}`}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  {block.hash}
-                </a>
-              </dd>
-            </div>
-          </dl>
-        </section>
-      ) : null}
-
-      {forks.length > 0 ? (
-        <section className="panel">
-          <h2>Fork schedule</h2>
-          <p className="panel-desc">
-            From <code>tempo_forkSchedule</code> — network upgrade timeline on{" "}
-            {config.label}.
+      {!subscribed ? (
+        <main className="landing">
+          <h1>Token transfer alerts for payment processors</h1>
+          <p className="lead">
+            Watch merchant addresses on Tempo and get instant webhooks when
+            TIP-20 stablecoins arrive—built for reconciliation, not block
+            exploration.
           </p>
-          <div className="fork-table-wrap">
-            <table className="fork-table">
-              <thead>
-                <tr>
-                  <th>Fork</th>
-                  <th>Activation</th>
-                  <th>Status</th>
-                  <th>Fork ID</th>
-                </tr>
-              </thead>
-              <tbody>
-                {forks.map((fork) => (
-                  <tr
-                    key={fork.name}
-                    className={
-                      fork.name === activeFork
-                        ? "active-fork"
-                        : fork.active
-                          ? "activated"
-                          : ""
-                    }
-                  >
-                    <td className="mono">{fork.name}</td>
-                    <td>{formatActivationTime(fork.activationTime)}</td>
-                    <td>
-                      {fork.name === activeFork ? (
-                        <span className="badge current">Current</span>
-                      ) : fork.active ? (
-                        <span className="badge done">Active</span>
-                      ) : (
-                        <span className="badge pending">Scheduled</span>
-                      )}
-                    </td>
-                    <td className="mono muted">
-                      {fork.forkId ? shortenHash(fork.forkId, 4) : "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+
+          <ul className="features">
+            <li>Monitor up to 25 deposit addresses</li>
+            <li>Webhook on every incoming pathUSD, AlphaUSD, BetaUSD, or ThetaUSD transfer</li>
+            <li>~4s detection via Tempo public RPC</li>
+            <li>Signed payloads for your payment stack</li>
+          </ul>
+
+          <div className="pricing">
+            <span className="price">$5</span>
+            <span className="per">/ month</span>
           </div>
-        </section>
-      ) : null}
 
-      {config.faucetEnabled ? <FaucetPanel /> : null}
+          {!me?.stripeConfigured && !me?.devBypass ? (
+            <p className="warn">
+              Stripe is not configured. Set <code>STRIPE_SECRET_KEY</code> and{" "}
+              <code>STRIPE_PRICE_ID</code> in <code>.env</code>, or use{" "}
+              <code>DEV_BYPASS_PAYMENT=true</code> locally.
+            </p>
+          ) : null}
 
-      <RpcReference />
+          <button
+            type="button"
+            className="primary"
+            disabled={checkoutLoading || (!me?.stripeConfigured && !me?.devBypass)}
+            onClick={() => void handleSubscribe()}
+          >
+            {checkoutLoading ? "Redirecting…" : "Subscribe for $5/month"}
+          </button>
 
-      {snapshot?.clientVersion ? (
-        <footer className="footer">
-          <span>
-            Client: <code>{snapshot.clientVersion}</code>
-          </span>
-          <a href={RPC_DOCS_URL} target="_blank" rel="noreferrer">
-            docs.tempo.xyz/protocol/rpc
-          </a>
-        </footer>
-      ) : null}
+          {error ? <p className="error">{error}</p> : null}
+        </main>
+      ) : (
+        <main className="dashboard">
+          <section className="card">
+            <h2>Webhook</h2>
+            <p className="hint">
+              We POST a signed JSON payload on each incoming transfer to your
+              addresses.
+            </p>
+            <form onSubmit={(e) => void handleSaveWebhook(e)}>
+              <label>
+                Network
+                <select
+                  value={network}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setNetwork(v);
+                    void updateSettings({ network: v });
+                  }}
+                >
+                  <option value="mainnet">Mainnet</option>
+                  <option value="testnet">Moderato (Testnet)</option>
+                </select>
+              </label>
+              <label>
+                Webhook URL
+                <input
+                  type="url"
+                  placeholder="https://api.yourcompany.com/tempo/payments"
+                  value={webhookUrl}
+                  onChange={(e) => setWebhookUrl(e.target.value)}
+                />
+              </label>
+              <button type="submit" className="secondary" disabled={savingWebhook}>
+                {savingWebhook ? "Saving…" : "Save"}
+              </button>
+            </form>
+            {webhookSecret ? (
+              <p className="secret-hint">
+                Verify signatures with secret:{" "}
+                <code className="secret">{webhookSecret}</code>
+              </p>
+            ) : null}
+            <pre className="sample">{`{
+  "event": "payment.received",
+  "network": "mainnet",
+  "watchedAddress": "0x…",
+  "token": { "symbol": "pathUSD", … },
+  "transfer": { "from", "to", "amountFormatted" },
+  "transaction": { "hash", "blockNumber" }
+}`}</pre>
+          </section>
+
+          <section className="card">
+            <h2>Watched addresses</h2>
+            <p className="hint">
+              Alerts fire when any TIP-20 token is sent <em>to</em> these
+              addresses on {network === "testnet" ? "Moderato" : "mainnet"}.
+            </p>
+            <form className="inline-form" onSubmit={(e) => void handleAddAddress(e)}>
+              <input
+                type="text"
+                placeholder="0x merchant address"
+                value={newAddress}
+                onChange={(e) => setNewAddress(e.target.value)}
+                spellCheck={false}
+              />
+              <input
+                type="text"
+                placeholder="Label (optional)"
+                value={newLabel}
+                onChange={(e) => setNewLabel(e.target.value)}
+              />
+              <button type="submit" className="primary">
+                Add
+              </button>
+            </form>
+
+            {addresses.length === 0 ? (
+              <p className="empty">No addresses yet. Add a deposit address above.</p>
+            ) : (
+              <ul className="address-list">
+                {addresses.map((a) => (
+                  <li key={a.id}>
+                    <div>
+                      <code>{shorten(a.address)}</code>
+                      {a.label ? <span className="label">{a.label}</span> : null}
+                    </div>
+                    <button
+                      type="button"
+                      className="text-btn"
+                      onClick={() =>
+                        void removeAddress(a.id).then(({ addresses: addrs }) =>
+                          setAddresses(addrs),
+                        )
+                      }
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="card">
+            <h2>Recent payments</h2>
+            {alerts.length === 0 ? (
+              <p className="empty">
+                Waiting for incoming transfers. Send a test payment to a watched
+                address.
+              </p>
+            ) : (
+              <ul className="alert-list">
+                {alerts.map((a) => (
+                  <li key={a.id}>
+                    <div className="alert-main">
+                      <strong>
+                        +{a.amount_formatted} {a.token_symbol}
+                      </strong>
+                      <span className="muted">→ {shorten(a.watched_address)}</span>
+                    </div>
+                    <div className="alert-meta">
+                      <span>from {shorten(a.from_address)}</span>
+                      <span>
+                        {a.webhook_delivered ? "webhook ✓" : "webhook pending"}
+                      </span>
+                      <span>{new Date(a.created_at).toLocaleString()}</span>
+                    </div>
+                    <code className="tx">{shorten(a.tx_hash)}</code>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {error ? <p className="error">{error}</p> : null}
+        </main>
+      )}
     </div>
   );
 }
