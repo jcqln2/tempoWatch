@@ -32,23 +32,47 @@ export interface Alert {
   created_at: number;
 }
 
+const API_BASE =
+  import.meta.env.VITE_API_URL ??
+  (import.meta.env.DEV ? "" : "");
+
+const REQUEST_TIMEOUT_MS = 12_000;
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...init?.headers,
-    },
-  });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) {
-    throw Object.assign(new Error(data.error ?? res.statusText), {
-      status: res.status,
-      data,
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      credentials: "include",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...init?.headers,
+      },
     });
+    const data = (await res.json().catch(() => ({}))) as T & {
+      error?: string;
+      message?: string;
+    };
+    if (!res.ok) {
+      throw Object.assign(
+        new Error(data.message ?? data.error ?? res.statusText),
+        { status: res.status, data },
+      );
+    }
+    return data;
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error(
+        "Request timed out. Is the API server running? Run npm run dev and check the [server] port in the terminal (default 3002).",
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  return data;
 }
 
 export const getMe = () => api<MeResponse>("/api/me");

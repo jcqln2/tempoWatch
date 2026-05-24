@@ -13,32 +13,45 @@ import {
 import { deliverWebhook, type TransferAlertPayload } from "./webhook.js";
 
 const POLL_MS = 4_000;
-const BLOCK_CHUNK = 50;
+/** Only scan a few blocks per tick so API handlers stay responsive */
+const MAX_BLOCKS_PER_TICK = 4;
 const START_LAG_BLOCKS = 3;
+const MAX_LOGS_PER_TICK = 80;
+const MONITOR_START_DELAY_MS = 2_500;
+
+let ticking = false;
 
 export function startMonitor() {
   console.log("[monitor] watching TIP-20 incoming transfers");
-  void tick();
-  setInterval(() => void tick(), POLL_MS);
+  setTimeout(() => {
+    void tick();
+    setInterval(() => void tick(), POLL_MS);
+  }, MONITOR_START_DELAY_MS);
 }
 
 async function tick() {
-  const rows = listAllWatchedForMonitor();
-  if (rows.length === 0) return;
+  if (ticking) return;
+  ticking = true;
+  try {
+    const rows = listAllWatchedForMonitor();
+    if (rows.length === 0) return;
 
-  const byNetwork = new Map<NetworkId, typeof rows>();
-  for (const row of rows) {
-    const network = row.network as NetworkId;
-    if (!byNetwork.has(network)) byNetwork.set(network, []);
-    byNetwork.get(network)!.push(row);
-  }
-
-  for (const [network, watchers] of byNetwork) {
-    try {
-      await scanNetwork(network, watchers);
-    } catch (err) {
-      console.error(`[monitor] ${network} error:`, err);
+    const byNetwork = new Map<NetworkId, typeof rows>();
+    for (const row of rows) {
+      const network = row.network as NetworkId;
+      if (!byNetwork.has(network)) byNetwork.set(network, []);
+      byNetwork.get(network)!.push(row);
     }
+
+    for (const [network, watchers] of byNetwork) {
+      try {
+        await scanNetwork(network, watchers);
+      } catch (err) {
+        console.error(`[monitor] ${network} error:`, err);
+      }
+    }
+  } finally {
+    ticking = false;
   }
 }
 
@@ -52,79 +65,87 @@ async function scanNetwork(
 
   let fromBlock = getChainCursor(network)?.last_block;
   if (fromBlock == null) {
-    fromBlock = Math.max(0, safeHead - BLOCK_CHUNK);
-  } else {
-    fromBlock = fromBlock + 1;
+    // Start at chain head — no historical backlog on first run
+    fromBlock = safeHead;
+    setChainCursor(network, safeHead);
+    return;
   }
+  fromBlock = fromBlock + 1;
 
   if (fromBlock > safeHead) return;
 
-  const uniqueAddresses = [...new Set(watchers.map((w) => w.address.toLowerCase()))];
+  const end = Math.min(fromBlock + MAX_BLOCKS_PER_TICK - 1, safeHead);
+  const uniqueAddresses = [
+    ...new Set(watchers.map((w) => w.address.toLowerCase())),
+  ];
 
-  for (let start = fromBlock; start <= safeHead; start += BLOCK_CHUNK + 1) {
-    const end = Math.min(start + BLOCK_CHUNK, safeHead);
+  let processedLogs = 0;
 
-    for (const address of uniqueAddresses) {
-      const addressWatchers = watchers.filter(
-        (w) => w.address.toLowerCase() === address,
-      );
-      if (addressWatchers.length === 0) continue;
+  for (const address of uniqueAddresses) {
+    if (processedLogs >= MAX_LOGS_PER_TICK) break;
 
-      const logs = await getIncomingTransfers(network, address, start, end);
+    const addressWatchers = watchers.filter(
+      (w) => w.address.toLowerCase() === address,
+    );
+    if (addressWatchers.length === 0) continue;
 
-      for (const log of logs) {
-        const transfer = parseTransferLog(log);
+    const logs = await getIncomingTransfers(network, address, fromBlock, end);
 
-        for (const watcher of addressWatchers) {
-          const payload: TransferAlertPayload = {
-            event: "payment.received",
-            network,
-            watchedAddress: address,
-            token: {
-              address: transfer.tokenAddress,
-              symbol: transfer.tokenSymbol,
-            },
-            transfer: {
-              from: transfer.from,
-              to: transfer.to,
-              amount: transfer.amount,
-              amountFormatted: transfer.amountFormatted,
-            },
-            transaction: {
-              hash: transfer.txHash,
-              blockNumber: transfer.blockNumber,
-            },
-            receivedAt: new Date().toISOString(),
-          };
+    for (const log of logs) {
+      if (processedLogs >= MAX_LOGS_PER_TICK) break;
+      processedLogs++;
 
-          let delivered = false;
-          if (watcher.webhook_url) {
-            delivered = await deliverWebhook(
-              watcher.webhook_url,
-              watcher.webhook_secret,
-              payload,
-            );
-          }
+      const transfer = parseTransferLog(log);
 
-          insertAlert({
-            userId: watcher.user_id,
-            watchedAddress: address,
-            network,
-            tokenAddress: transfer.tokenAddress,
-            tokenSymbol: transfer.tokenSymbol,
-            fromAddress: transfer.from,
-            toAddress: transfer.to,
+      for (const watcher of addressWatchers) {
+        const payload: TransferAlertPayload = {
+          event: "payment.received",
+          network,
+          watchedAddress: address,
+          token: {
+            address: transfer.tokenAddress,
+            symbol: transfer.tokenSymbol,
+          },
+          transfer: {
+            from: transfer.from,
+            to: transfer.to,
             amount: transfer.amount,
             amountFormatted: transfer.amountFormatted,
-            txHash: transfer.txHash,
+          },
+          transaction: {
+            hash: transfer.txHash,
             blockNumber: transfer.blockNumber,
-            logIndex: transfer.logIndex,
-            webhookDelivered: delivered,
-          });
+          },
+          receivedAt: new Date().toISOString(),
+        };
+
+        let delivered = false;
+        if (watcher.webhook_url) {
+          delivered = await deliverWebhook(
+            watcher.webhook_url,
+            watcher.webhook_secret,
+            payload,
+          );
         }
+
+        insertAlert({
+          userId: watcher.user_id,
+          watchedAddress: address,
+          network,
+          tokenAddress: transfer.tokenAddress,
+          tokenSymbol: transfer.tokenSymbol,
+          fromAddress: transfer.from,
+          toAddress: transfer.to,
+          amount: transfer.amount,
+          amountFormatted: transfer.amountFormatted,
+          txHash: transfer.txHash,
+          blockNumber: transfer.blockNumber,
+          logIndex: transfer.logIndex,
+          webhookDelivered: delivered,
+        });
       }
     }
-
-    setChainCursor(network, end);
   }
+
+  setChainCursor(network, end);
 }

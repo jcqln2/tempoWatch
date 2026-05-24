@@ -24,7 +24,7 @@ import { startMonitor } from "./monitor.js";
 import { isValidAddress, NETWORKS, type NetworkId } from "./tempo.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.PORT ?? 3001);
+const PORT = Number(process.env.PORT ?? 3002);
 const CLIENT_URL = process.env.CLIENT_URL ?? "http://localhost:5173";
 const SESSION_COOKIE = "tw_session";
 const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -40,7 +40,21 @@ const app = express();
 
 app.use(
   cors({
-    origin: CLIENT_URL,
+    origin(origin, callback) {
+      if (
+        !origin ||
+        /^http:\/\/127\.0\.0\.1:\d+$/.test(origin) ||
+        /^http:\/\/localhost:\d+$/.test(origin)
+      ) {
+        callback(null, true);
+        return;
+      }
+      if (origin === CLIENT_URL) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
     credentials: true,
   }),
 );
@@ -309,7 +323,18 @@ if (existsSync(distPath)) {
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`[server] http://localhost:${PORT}`);
+const server = app.listen(PORT, "127.0.0.1", () => {
+  console.log(`[server] http://127.0.0.1:${PORT}`);
   startMonitor();
+});
+
+server.on("error", (err: NodeJS.ErrnoException) => {
+  if (err.code === "EADDRINUSE") {
+    console.error(
+      `[server] Port ${PORT} is already in use (often Next.js on 3001). Set PORT=3002 in .env and restart.`,
+    );
+  } else {
+    console.error("[server] failed to start:", err.message);
+  }
+  process.exit(1);
 });

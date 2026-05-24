@@ -40,6 +40,8 @@ export default function App() {
       setWebhookUrl(profile.settings.webhookUrl ?? "");
       setNetwork(profile.settings.network);
       setWebhookSecret(profile.webhookSecret);
+      setError(null);
+      setLoading(false);
 
       if (profile.subscribed) {
         const [{ addresses: addrs }, { alerts: list }] = await Promise.all([
@@ -49,10 +51,13 @@ export default function App() {
         setAddresses(addrs);
         setAlerts(list);
       }
-    } catch {
-      setError("Could not reach the server. Run npm run dev.");
-    } finally {
+    } catch (err) {
       setLoading(false);
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not reach the server. Run npm run dev.",
+      );
     }
   }, []);
 
@@ -154,7 +159,7 @@ export default function App() {
             <span className="per">/ month</span>
           </div>
 
-          {!me?.stripeConfigured && !me?.devBypass ? (
+          {me && !me.stripeConfigured && !me.devBypass ? (
             <p className="warn">
               Stripe is not configured. Set <code>STRIPE_SECRET_KEY</code> and{" "}
               <code>STRIPE_PRICE_ID</code> in <code>.env</code>, or use{" "}
